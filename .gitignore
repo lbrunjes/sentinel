@@ -1,0 +1,8 @@
+bin/
+obj/
+sentinel-*.jsonl
+sentinel-certs-*/
+*.user
+.vs/
+dist/
+*.pfx
