@@ -9,8 +9,9 @@ A terminal tool for Windows and Linux that shows:
 - **Open files**: the files, sockets, pipes and devices a process has open.
 - **Recording**: captures process start, exec and exit events, including processes that live for under a millisecond.
 - **Certificate extraction**: pulls out the certificates used to sign executables, libraries and drivers.
+- **Sysinternals interop**: records in Sysmon and Process Monitor formats, reads Sysmon logs and Procmon CSV exports, and prints Sigcheck, handle, listdlls and tcpvcon layouts (see [Sysinternals compatibility](#sysinternals-compatibility)).
 
-It uses no third-party packages. Everything comes from the .NET base class library plus direct calls into the OS: `/proc` and libc on Linux; kernel32, ntdll, advapi32, iphlpapi, tdh and wintrust on Windows.
+It uses no third-party packages. Everything comes from the .NET base class library plus direct calls into the OS: `/proc` and libc on Linux; kernel32, ntdll, advapi32, iphlpapi, tdh, wintrust and wevtapi on Windows.
 
 ## Signature column
 
@@ -84,15 +85,30 @@ sentinel sig sentinel.exe                         # or Get-AuthenticodeSignature
 ## Usage
 
 ```
-sentinel [tui] [--interval SECONDS] [--poll] [--record FILE]   interactive UI (default)
-sentinel list [--tree] [--json] [--sig] [--filter TEXT]        processes (--sig: signature/trust)
-sentinel ports                                                 sockets and owners
-sentinel files PID                                             open files/handles
-sentinel chain PID                                             calling-process chain
-sentinel record [-o FILE.jsonl] [-d SECONDS] [--poll]          record process events
-sentinel sig FILE...                                           show a file's signature
+sentinel [tui] [--interval S] [--record FILE] [--load FILE] [REC OPTS]  interactive UI (default)
+sentinel list [--tree] [--json] [--sig] [--filter TEXT]       processes (--sig: signature/trust)
+sentinel ports [--format tcpvcon]                             sockets and owners
+sentinel files PID [--format handle]                          open files/handles
+sentinel modules PID [--format listdlls]                      loaded DLLs / shared objects
+sentinel chain PID                                            calling-process chain
+sentinel record [-o FILE] [-d SECONDS] [REC OPTS]             record process events
+sentinel import FILE [--date YYYY-MM-DD]                      print events from a file
+sentinel convert IN OUT [--to FORMAT] [--date YYYY-MM-DD]     convert between event formats
+sentinel sig [--csv] [-h] [--no-catalog] PATH...              signature (--csv: Sigcheck layout)
 sentinel certs [-o DIR] [--processes] [--modules] [--chain] [--no-catalog] [PATH...]
 ```
+
+Recording options (`REC OPTS`), for `record` and the TUI's `r` key:
+
+| Option | Meaning |
+|---|---|
+| `--format FMT` | `jsonl` (default), `sysmon-xml`, `sysmon-json` or `procmon-csv`. `record -o` also picks the format from the extension (`.xml`, `.json`, `.csv`) |
+| `--source SRC` | `auto` (kernel events, falling back to polling), `poll`, or `sysmon` to read events from an installed Sysmon |
+| `--poll` | Same as `--source poll` |
+| `--network` | Also record new TCP connections. This polls the socket table once a second, so very short connections can be missed |
+| `--sysmon-provider NAME` | Provider name written in Sysmon output. The default is `Sentinel`; set `Microsoft-Windows-Sysmon` only for a pipeline that filters on it |
+| `--hashes LIST` | The Sysmon `Hashes` field: any of `MD5,SHA1,SHA256,IMPHASH`, or `none`. The default is `SHA256,IMPHASH` |
+| `--sysmon-log PATH` | The syslog file that Sysmon for Linux writes to. The default is `/var/log/syslog`, then `/var/log/messages` |
 
 ### TUI keys
 
@@ -100,16 +116,30 @@ sentinel certs [-o DIR] [--processes] [--modules] [--chain] [--no-catalog] [PATH
 |---|---|
 | `1` `2` `3` `4` / Tab | Processes, Tree, Ports and Events views (`t` switches between list and tree) |
 | ↑ ↓ PgUp PgDn Home End, `j`/`k` | Move the selection |
-| Enter | Details: owner, calling chain, children, ports, open files, loaded modules, executable signature |
+| Enter | Details: owner, directory, integrity/session/logon, process GUID, calling chain, children, ports, open files, loaded modules, executable version info, hashes and signature |
 | `u` | In details: open the parent process |
 | `/` | Filter by name, user, command, PID or port. Esc clears the filter |
 | `s` | Change the sort order: pid, name, user, memory, files, ports, signature |
-| `r` | Start or stop recording. Events are also written to `sentinel-<time>.jsonl` |
+| `r` | Start or stop recording. Events are also written to `sentinel-<time>.jsonl` (or the extension of `--format`) |
 | `c` | Clear the recorded event list |
 | `x` / `X` | Export signing certificates for the selected process / for all processes |
 | space, F5 | Pause or resume auto-refresh; refresh now |
 | `?` | Help |
 | `q`, Ctrl+C | Quit |
+
+## Sysinternals compatibility
+
+These features let sentinel's output go into tools and scripts that already read Sysinternals output, and let sentinel read Sysinternals logs.
+
+- **Sysmon events.** `record --format sysmon-xml` writes one event XML per line, in the form Sysmon for Linux writes to syslog. `sysmon-json` writes the same data as JSON. Process start is event 1, network connection (`--network`) is event 3 and process exit is event 5. The fields follow the Sysmon schema, including `ProcessGuid`, `ParentProcessGuid`, `Hashes`, `IntegrityLevel`, `LogonId`, `TerminalSessionId`, `CurrentDirectory` and the version-resource fields. A process's `ProcessGuid` comes from the machine ID, PID and start time, so its start, connections and exit carry the same GUID. On Linux a fork that does not exec is not written as event 1, as in Sysmon for Linux.
+- **Sysmon as a source.** `--source sysmon` records from an installed Sysmon instead of sentinel's own watcher. On Windows it reads the `Microsoft-Windows-Sysmon/Operational` event log, which needs Administrator. On Linux it follows the syslog file. The original Sysmon fields are passed through unchanged to Sysmon-format output.
+- **Sigcheck CSV.** `sig --csv PATH...` prints the columns of `sigcheck -c`: Path, Verified, Date, Publisher, Company, Description, Product, Product Version, File Version, Machine Type. `-h` adds MD5, SHA1, PESHA1, PESHA256, SHA256 and IMP (imphash). A directory argument is scanned recursively. Verified is `Signed`, `Unsigned` or the reason verification failed. Date is the signing time, or the link time for an unsigned PE file.
+- **Process Explorer parity.** On Windows the trust decision is made by WinVerifyTrust, the same check Process Explorer's "Verify signatures" option uses. It runs offline (no revocation checks). On both platforms the file's Authenticode hash is compared with the signed digest, and a mismatch shows as `TAMPERED`.
+- **handle, listdlls and tcpvcon layouts.** `files PID --format handle`, `modules PID --format listdlls` and `ports --format tcpvcon` (the `tcpvcon -a -c` CSV) follow those tools' layouts. handle.exe's access flags are not collected and print as `(---)`. TCP state names use the Windows spelling (`LISTENING`, `SYN_RCVD`, …).
+- **Process Monitor CSV.** `procmon-csv` writes Process Create, Process Start, Process Exit, TCP Connect and TCP Accept rows in Procmon's CSV layout. `import`, `convert` and `tui --load` read Procmon CSV exports in the default column set. They also read the Image Path, User, Parent PID and Command Line columns when those are included. Procmon's Time of Day column has no date: the file's modification date is used unless `--date` gives one. Procmon's native PML format is not supported, so save as CSV in Procmon first.
+- **Import and convert.** `import`, `convert` and `tui --load` detect the format of their input: sentinel JSONL, Sysmon XML (including raw syslog lines from Sysmon for Linux), Sysmon JSON, Procmon CSV, or `.evtx` on Windows (for example a log saved from Event Viewer).
+
+Limits: imphash follows pefile, except that imports by ordinal from `ws2_32`/`oleaut32` are not resolved to names, so those few binaries get a different imphash. Event IDs other than 1, 3 and 5 are ignored when reading Sysmon logs.
 
 ## Privileges
 
@@ -166,12 +196,17 @@ sentinel/
     NetlinkProcWatcher.cs       kernel process connector
     Windows/                    Win32 declarations, WindowsPlatform, ETW watcher
   Signing/                      PKCS#7 parser (System.Formats.Asn1), PE / kernel-module /
-                                catalog readers, certificate exporter
+                                catalog readers, PE image parser (version info, imphash,
+                                Authenticode hash), WinVerifyTrust, certificate exporter
+  Interop/                      Sysmon / Procmon / Sigcheck / handle / listdlls / tcpvcon
+                                formats, Sysmon event sources, network watcher, import
   Tui/                          ANSI screen renderer and the interactive app
-tests/                          NUnit tests (parsers, tree/chain, signatures, live platform)
+tests/                          NUnit tests (parsers, tree/chain, signatures, live platform,
+                                event formats, PE metadata, Sysinternals layouts)
 ```
 
 ## Test status
 
 - **Linux:** tested directly. The netlink recorder was tested unprivileged, which this kernel allows. It has not been tested as root.
-- **Windows:** the Windows build was tested under Wine for the process list, owners, command lines, the handle table and open files, and the fallback to polling. Wine does not implement ETW tracing, catalog lookups or socket tables, so those three still need a run on real Windows.
+- **Windows:** the Windows build was tested under Wine for the process list, owners, command lines, the handle table and open files, and the fallback to polling. Wine does not implement ETW tracing, catalog lookups or socket tables, so those three still need a run on real Windows. The same applies to WinVerifyTrust, reading the Sysmon event log and `.evtx` files. The Windows build's `sig --csv`, `modules --format listdlls` and Sysmon XML recording were run under Wine.
+- **Interop formats:** round-trip tests cover JSONL, Sysmon XML/JSON and Procmon CSV. The Procmon CSV reader was tested against a hand-written export and has not yet been tested against a file saved by Procmon itself. Reading Sysmon for Linux's syslog was tested with sentinel's own XML output only, not with a running Sysmon.

@@ -1,6 +1,7 @@
 ﻿using System.Globalization;
 using System.Text.Json;
 using Sentinel.Core;
+using Sentinel.Interop;
 using Sentinel.Platform;
 using Sentinel.Signing;
 using Sentinel.Tui;
@@ -13,20 +14,43 @@ public static class Program
         sentinel - process, port, open-file and code-signing monitor for Windows and Linux
 
         usage:
-          sentinel [tui] [--interval SECONDS] [--poll] [--record FILE]
-                                       interactive terminal UI (default)
+          sentinel [tui] [--interval SECONDS] [--record FILE] [--load FILE] [RECORDING OPTIONS]
+                                       interactive terminal UI (default); --load shows events
+                                       from a recording, Sysmon log or Procmon CSV export
           sentinel list [--tree] [--json] [--sig] [--filter TEXT]
                                        print processes with owner and port count
                                        (--sig adds signature / chain-trust status)
-          sentinel ports               print every socket and its owning process
-          sentinel files PID           print the files/handles a process has open
+          sentinel ports [--format tcpvcon]
+                                       print every socket and its owning process
+          sentinel files PID [--format handle]
+                                       print the files/handles a process has open
+          sentinel modules PID [--format listdlls]
+                                       print the images (DLLs / shared objects) a process has loaded
           sentinel chain PID           print the calling-process chain of PID
-          sentinel record [-o FILE] [-d SECONDS] [--poll]
+          sentinel record [-o FILE] [-d SECONDS] [RECORDING OPTIONS]
                                        record process start/exit events (Ctrl+C to stop)
-          sentinel sig FILE...         show the signature/certificates of files
+          sentinel import FILE [--date YYYY-MM-DD]
+                                       print events from a recording, Sysmon log or Procmon CSV
+          sentinel convert IN OUT [--to FORMAT] [--date YYYY-MM-DD]
+                                       convert between event formats (default: from OUT's extension)
+          sentinel sig [--csv] [-h] [--no-catalog] PATH...
+                                       show the signature/certificates of files; --csv prints
+                                       Sigcheck-style CSV (sigcheck -c), -h adds hashes
           sentinel certs [-o DIR] [--processes] [--modules] [--chain] [--no-catalog] [PATH...]
                                        extract signing certificates of files/directories,
                                        or of all running processes' executables (default)
+
+        recording options:
+          --format FMT                 jsonl (default), sysmon-xml, sysmon-json or procmon-csv
+          --source SRC                 auto (kernel events, default), poll, or sysmon (read an
+                                       installed Sysmon: event log on Windows, syslog on Linux)
+          --poll                       same as --source poll
+          --network                    also record new TCP connections (Sysmon event 3)
+          --sysmon-provider NAME       provider name in Sysmon output (default Sentinel; use
+                                       Microsoft-Windows-Sysmon for pipelines that require it)
+          --hashes LIST                hashes in Sysmon output, e.g. SHA1,MD5,SHA256,IMPHASH
+                                       (default SHA256,IMPHASH; "none" to skip hashing)
+          --sysmon-log PATH            syslog file Sysmon for Linux writes to
 
         Run as root / Administrator to see every process's files and sockets and to record
         with kernel events (netlink on Linux, ETW on Windows) instead of polling.
@@ -46,6 +70,9 @@ public static class Program
                 "ports" => Ports(o),
                 "files" => Files(o),
                 "chain" => Chain(o),
+                "modules" or "dlls" => Modules(o),
+                "import" => Import(o),
+                "convert" => Convert(o),
                 "record" => Record(o),
                 "sig" => Sig(o),
                 "certs" => Certs(o),
@@ -76,7 +103,11 @@ public static class Program
         if (o.Has("-h", "--help")) return Help();
         var platform = PlatformFactory.Create();
         var interval = TimeSpan.FromSeconds(double.Parse(o.Value("--interval", "-i") ?? "2", CultureInfo.InvariantCulture));
-        return new App(platform, interval, o.Has("--poll"), o.Value("--record")).Run();
+        var recOpt = RecordingOptions(o, null);
+        List<ProcEvent>? loaded = null;
+        var load = o.Value("--load");
+        if (load != null) loaded = EventImport.Read(load, Date(o));
+        return new App(platform, interval, recOpt, o.Value("--record"), loaded, load).Run();
     }
 
     static int List(Options o)
@@ -153,9 +184,51 @@ public static class Program
         return 0;
     }
 
+    static RecorderOptions RecordingOptions(Options o, string? output)
+    {
+        var source = o.Has("--poll") ? "poll" : RecorderOptions.ValidateSource(o.Value("--source") ?? "auto");
+        var format = EventFormats.Validate(o.Value("--format") ?? (output != null ? FormatFromExtension(output) : null) ?? EventFormats.Jsonl);
+        var hashes = o.Value("--hashes");
+        var sysmon = new SysmonOptions
+        {
+            Provider = o.Value("--sysmon-provider") ?? "Sentinel",
+            Hashes = hashes == null ? new SysmonOptions().Hashes
+                : hashes.Equals("none", StringComparison.OrdinalIgnoreCase) ? Array.Empty<string>()
+                : hashes.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(ValidHash).ToArray(),
+        };
+        return new RecorderOptions
+        {
+            OutputPath = output, Format = format, Source = source, Network = o.Has("--network"),
+            SysmonLogPath = o.Value("--sysmon-log"), Sysmon = sysmon,
+        };
+
+        static string ValidHash(string h) => h.ToUpperInvariant() is "MD5" or "SHA1" or "SHA256" or "IMPHASH"
+            ? h.ToUpperInvariant() : throw new ArgumentException($"unknown hash '{h}' (use MD5, SHA1, SHA256, IMPHASH)");
+    }
+
+    static string? FormatFromExtension(string path) => Path.GetExtension(path).ToLowerInvariant() switch
+    {
+        ".xml" => EventFormats.SysmonXml,
+        ".json" => EventFormats.SysmonJson,
+        ".csv" => EventFormats.ProcmonCsv,
+        ".jsonl" => EventFormats.Jsonl,
+        _ => null,
+    };
+
+    static DateTime? Date(Options o) =>
+        o.Value("--date") is { } d ? DateTime.ParseExact(d, "yyyy-MM-dd", CultureInfo.InvariantCulture) : null;
+
     static int Ports(Options o)
     {
         var snap = PlatformFactory.Create().Snapshot();
+        var format = o.Value("--format");
+        if (format == "tcpvcon")
+        {
+            foreach (var s in snap.Sockets.Where(s => s.Proto.StartsWith("tcp", StringComparison.OrdinalIgnoreCase) || s.Proto.StartsWith("udp", StringComparison.OrdinalIgnoreCase)))
+                Console.WriteLine(SysinternalsText.TcpvconLine(s, snap.ByPid.GetValueOrDefault(s.Pid)));
+            return 0;
+        }
+        if (format != null) throw new ArgumentException($"unknown format '{format}' (use tcpvcon)");
         Console.WriteLine($"{"PROTO",-5} {"LOCAL",-30} {"REMOTE",-30} {"STATE",-12} {"PID",7}  PROCESS");
         foreach (var s in snap.Sockets.OrderBy(s => s.State is "LISTEN" or "UNCONN" or "" ? 0 : 1).ThenBy(s => s.LocalPort))
         {
@@ -168,10 +241,75 @@ public static class Program
     static int Files(Options o)
     {
         int pid = o.Pid();
-        var r = PlatformFactory.Create().GetOpenFiles(pid);
+        var platform = PlatformFactory.Create();
+        var r = platform.GetOpenFiles(pid);
         if (r.Note != null) Console.Error.WriteLine($"note: {r.Note}");
-        foreach (var f in r.Files) Console.WriteLine($"{f.Handle,8} {f.Kind,-7} {f.Path}");
+        var format = o.Value("--format");
+        if (format == "handle") SysinternalsText.WriteHandles(Console.Out, platform.Query(pid), pid, r);
+        else if (format != null) throw new ArgumentException($"unknown format '{format}' (use handle)");
+        else foreach (var f in r.Files) Console.WriteLine($"{f.Handle,8} {f.Kind,-7} {f.Path}");
         return 0;
+    }
+
+    static int Modules(Options o)
+    {
+        int pid = o.Pid();
+        var platform = PlatformFactory.Create();
+        var mods = platform.GetModuleDetails(pid);
+        var format = o.Value("--format");
+        if (format == "listdlls") SysinternalsText.WriteModules(Console.Out, platform.Query(pid), pid, mods);
+        else if (format != null) throw new ArgumentException($"unknown format '{format}' (use listdlls)");
+        else
+        {
+            Console.WriteLine($"{"BASE",-18} {"SIZE",10}  PATH");
+            foreach (var m in mods) Console.WriteLine($"0x{m.Base:x16} {m.Size,10}  {m.Path}");
+        }
+        if (mods.Count == 0) Console.Error.WriteLine($"no modules for process {pid} (not running, or access denied)");
+        return mods.Count == 0 ? 1 : 0;
+    }
+
+    static int Import(Options o)
+    {
+        if (o.Positional.Count != 1) throw new ArgumentException("import needs one file");
+        var path = o.Positional[0];
+        var format = EventImport.Detect(path);
+        var events = EventImport.Read(path, format, Date(o));
+        // Feed through a recorder so exits and connections get names and lifetimes.
+        using var rec = new Recorder(PlatformFactory.Create());
+        rec.Load(events);
+        Console.WriteLine(EventHeader);
+        foreach (var e in rec.GetEvents()) Console.WriteLine(EventLine(e));
+        Console.Error.WriteLine($"{events.Count} events ({format})");
+        return 0;
+    }
+
+    static int Convert(Options o)
+    {
+        if (o.Positional.Count != 2) throw new ArgumentException("convert needs an input and an output file");
+        var (input, output) = (o.Positional[0], o.Positional[1]);
+        var to = o.Value("--to") ?? FormatFromExtension(output)
+            ?? throw new ArgumentException("cannot tell the output format from its extension; pass --to FORMAT");
+        var opt = RecordingOptions(new Options(new[] { "--format", to }.Concat(o.Raw).ToArray()), output);
+        var inFormat = EventImport.Detect(input);
+        var events = EventImport.Read(input, inFormat, Date(o));
+        var rec = new Recorder(PlatformFactory.Create());
+        rec.Load(events);
+        int n = EventImport.Convert(rec.GetEvents(), output, EventFormats.Validate(to), opt.Sysmon);
+        Console.Error.WriteLine($"{n} events: {input} ({inFormat}) -> {output} ({to})");
+        return 0;
+    }
+
+    const string EventHeader = "TIME         EVENT     PID    PPID USER             LIFETIME EXIT COMMAND";
+
+    static string EventLine(ProcEvent e)
+    {
+        var what = e.Network is { } n
+            ? (n.Initiated ? $"{n.Protocol} {n.SourceIp}:{n.SourcePort} -> {n.DestinationIp}:{n.DestinationPort}  {e.Name}"
+                : $"{n.Protocol} {n.DestinationIp}:{n.DestinationPort} <- {n.SourceIp}:{n.SourcePort}  {e.Name}")
+            : string.IsNullOrEmpty(e.CommandLine) ? e.Name : e.CommandLine;
+        var kind = e.Kind == ProcEventKind.Network ? "net" : e.Kind.ToString().ToLowerInvariant();
+        return $"{e.Time:HH:mm:ss.fff} {kind,-5} {e.Pid,7} {(e.ParentPid == 0 ? "" : e.ParentPid.ToString()),7} {Cut(e.User, 16),-16} "
+            + $"{(e.Lifetime.HasValue ? $"{e.Lifetime.Value.TotalMilliseconds:0.#}ms" : ""),8} {(e.ExitCode?.ToString() ?? ""),4} {what}";
     }
 
     static int Chain(Options o)
@@ -193,18 +331,18 @@ public static class Program
         var platform = PlatformFactory.Create();
         var output = o.Value("-o", "--output");
         var seconds = o.Value("-d", "--duration");
+        var opt = RecordingOptions(o, output);
         using var rec = new Recorder(platform);
         rec.Remember(platform.Snapshot().Processes);
         rec.Recorded += e =>
         {
-            var line = $"{e.Time:HH:mm:ss.fff} {e.Kind.ToString().ToLowerInvariant(),-5} {e.Pid,7} {(e.ParentPid == 0 ? "" : e.ParentPid.ToString()),7} {Cut(e.User, 14),-14} "
-                + $"{(e.Lifetime.HasValue ? $"{e.Lifetime.Value.TotalMilliseconds:0.#}ms" : ""),10} {(e.ExitCode?.ToString() ?? ""),4} {(string.IsNullOrEmpty(e.CommandLine) ? e.Name : e.CommandLine)}";
+            var line = EventLine(e);
             lock (Console.Out) Console.WriteLine(line);
         };
-        rec.Start(output, o.Has("--poll"));
-        Console.Error.WriteLine($"recording with {rec.Mode}{(output != null ? $" -> {rec.OutputPath}" : "")}; Ctrl+C to stop");
+        rec.Start(opt);
+        Console.Error.WriteLine($"recording with {rec.Mode}{(output != null ? $" -> {rec.OutputPath} ({rec.Format})" : "")}; Ctrl+C to stop");
         if (rec.Note != null) Console.Error.WriteLine($"note: {rec.Note}");
-        Console.WriteLine($"{"TIME",-12} {"EVENT",-5} {"PID",7} {"PPID",7} {"USER",-14} {"LIFETIME",10} {"EXIT",4} COMMAND");
+        Console.WriteLine(EventHeader);
 
         using var done = new ManualResetEventSlim();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; done.Set(); };
@@ -218,10 +356,24 @@ public static class Program
     static int Sig(Options o)
     {
         if (o.Positional.Count == 0) throw new ArgumentException("sig needs at least one file");
+        bool catalog = !o.Has("--no-catalog");
+        if (o.Has("--csv", "-c"))
+        {
+            bool hashes = o.Has("-h", "--hash");
+            Console.WriteLine(Sigcheck.Header(hashes));
+            foreach (var t in Targets.ForPaths(o.Positional))
+            {
+                var s = SignatureReader.Read(t.ReadPath, t.Display, catalog);
+                Console.WriteLine(Sigcheck.Line(t.Display, s, TrustEvaluator.Evaluate(s), FileMetadata.Get(t.ReadPath), hashes));
+            }
+            foreach (var missing in o.Positional.Where(p => !File.Exists(p) && !Directory.Exists(p)))
+                Console.Error.WriteLine($"sentinel: {missing}: not found");
+            return 0;
+        }
         foreach (var path in o.Positional)
         {
             Console.WriteLine(path);
-            var sig = SignatureReader.Read(path, useCatalog: !o.Has("--no-catalog"));
+            var sig = SignatureReader.Read(path, useCatalog: catalog);
             var trust = TrustEvaluator.Evaluate(sig);
             Console.WriteLine($"   status: {trust.Label}{(trust.Signer.Length > 0 ? " - " + trust.Signer : "")}");
             if (sig.IsSigned && trust.Detail.Length > 0) Console.WriteLine($"   chain:  {trust.Detail}");
@@ -259,12 +411,19 @@ public static class Program
     /// <summary>Very small argument parser: flags, "--name value" options and positionals.</summary>
     sealed class Options
     {
-        static readonly HashSet<string> WithValue = new() { "--interval", "-i", "--record", "--filter", "-f", "-o", "--output", "-d", "--duration" };
+        static readonly HashSet<string> WithValue = new()
+        {
+            "--interval", "-i", "--record", "--filter", "-f", "-o", "--output", "-d", "--duration",
+            "--format", "--source", "--sysmon-provider", "--hashes", "--sysmon-log", "--load", "--to", "--date",
+        };
         readonly Dictionary<string, string?> _named = new();
         public List<string> Positional { get; } = new();
 
+        public string[] Raw { get; }
+
         public Options(string[] args)
         {
+            Raw = args;
             for (int i = 0; i < args.Length; i++)
             {
                 var a = args[i];

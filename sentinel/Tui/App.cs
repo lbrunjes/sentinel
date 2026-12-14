@@ -1,5 +1,6 @@
 using System.Globalization;
 using Sentinel.Core;
+using Sentinel.Interop;
 using Sentinel.Platform;
 using Sentinel.Signing;
 
@@ -32,6 +33,7 @@ public sealed class App
         public volatile OpenFilesResult? Files;
         public volatile List<string>? Modules;
         public volatile FileSignature? Signature;
+        public volatile FileMeta? Meta;
         public volatile bool Loading = true;
         public bool IsHelp;
     }
@@ -42,8 +44,10 @@ public sealed class App
     readonly Dictionary<(int, DateTime?), (TrustResult Result, int Version)> _sigByProc = new();
     int _lastSigVersion;
     readonly TimeSpan _interval;
-    readonly bool _forcePolling;
+    readonly RecorderOptions _recOpt;
     readonly string? _recordPath;
+    readonly List<ProcEvent>? _loaded;
+    readonly string? _loadedFrom;
     Screen _s = null!;
 
     SystemSnapshot _snap = new();
@@ -74,12 +78,20 @@ public sealed class App
     DateTime _lastRecDraw;
 
     public App(IPlatform platform, TimeSpan interval, bool forcePolling, string? recordPath)
+        : this(platform, interval, new RecorderOptions { Source = forcePolling ? "poll" : "auto" }, recordPath) { }
+
+    /// <param name="recordOptions">How recordings are made (format, source, network); OutputPath is ignored.</param>
+    /// <param name="loaded">Events read from a file (Procmon CSV, Sysmon log, JSONL) to show in the Events view.</param>
+    public App(IPlatform platform, TimeSpan interval, RecorderOptions recordOptions, string? recordPath,
+        List<ProcEvent>? loaded = null, string? loadedFrom = null)
     {
         _platform = platform;
         _rec = new Recorder(platform);
         _interval = interval;
-        _forcePolling = forcePolling;
+        _recOpt = recordOptions;
         _recordPath = recordPath;
+        _loaded = loaded;
+        _loadedFrom = loadedFrom;
     }
 
     public int Run()
@@ -94,6 +106,12 @@ public sealed class App
         _s = screen;
         try
         {
+            if (_loaded != null)
+            {
+                _rec.Load(_loaded);
+                _view = View.Events;
+                SetStatus($"loaded {_loaded.Count} events from {_loadedFrom}", Screen.Green, 10);
+            }
             if (_recordPath != null) ToggleRecording(_recordPath);
             bool dirty = true;
             while (!_quit)
@@ -306,11 +324,15 @@ public sealed class App
             SetStatus($"recording stopped ({_rec.Count} events)" + (_rec.OutputPath != null ? $", saved to {_rec.OutputPath}" : ""), Screen.Green, 10);
             return;
         }
-        path ??= Path.Combine(Environment.CurrentDirectory, $"sentinel-{DateTime.Now:yyyyMMdd-HHmmss}.jsonl");
+        path ??= Path.Combine(Environment.CurrentDirectory, $"sentinel-{DateTime.Now:yyyyMMdd-HHmmss}{EventFormats.Extension(_recOpt.Format)}");
         try
         {
             _rec.Remember(_snap.Processes);
-            _rec.Start(path, _forcePolling);
+            _rec.Start(new RecorderOptions
+            {
+                OutputPath = path, Format = _recOpt.Format, Source = _recOpt.Source, Network = _recOpt.Network,
+                SysmonLogPath = _recOpt.SysmonLogPath, Sysmon = _recOpt.Sysmon,
+            });
             SetStatus(_rec.Note ?? $"recording with {_rec.Mode} -> {_rec.OutputPath}", _rec.Note != null ? Screen.Yellow : Screen.Green, 10);
         }
         catch (Exception ex) { SetStatus("cannot record: " + ex.Message, Screen.Red, 10); }
@@ -375,7 +397,8 @@ public sealed class App
         return new ProcInfo
         {
             Pid = e.Pid, ParentPid = e.ParentPid, Name = e.Name, User = e.User, ExePath = e.ExePath,
-            CommandLine = e.CommandLine, StartTime = e.Time, Exited = e.Kind == ProcEventKind.Exit,
+            CommandLine = e.CommandLine, StartTime = e.ProcessStart ?? e.Time, Exited = e.Kind == ProcEventKind.Exit,
+            CurrentDirectory = e.CurrentDirectory, IntegrityLevel = e.IntegrityLevel, LogonId = e.LogonId, SessionId = e.SessionId,
         };
     }
 
@@ -405,7 +428,11 @@ public sealed class App
                     d.Modules = _platform.GetModules(d.Proc.Pid);
                 }
                 var exe = d.Live ? _platform.GetExecutableReadPath(d.Proc) : d.Proc.ExePath is { } e && File.Exists(e) ? e : null;
-                if (exe != null) d.Signature = SignatureReader.Read(exe, d.Proc.ExePath ?? exe);
+                if (exe != null)
+                {
+                    d.Signature = SignatureReader.Read(exe, d.Proc.ExePath ?? exe);
+                    d.Meta = FileMetadata.Get(exe);
+                }
             }
             catch { }
             finally
@@ -570,7 +597,9 @@ public sealed class App
         else
             items = events.Where(e => e.Pid.ToString(CultureInfo.InvariantCulture) == _filter || e.ParentPid.ToString(CultureInfo.InvariantCulture) == _filter
                     || e.Name.Contains(_filter, StringComparison.OrdinalIgnoreCase) || e.CommandLine.Contains(_filter, StringComparison.OrdinalIgnoreCase)
-                    || e.User.Contains(_filter, StringComparison.OrdinalIgnoreCase))
+                    || e.User.Contains(_filter, StringComparison.OrdinalIgnoreCase)
+                    || (e.Network is { } n && (n.DestinationIp.Contains(_filter) || n.SourceIp.Contains(_filter)
+                        || n.DestinationPort.ToString(CultureInfo.InvariantCulture) == _filter || n.SourcePort.ToString(CultureInfo.InvariantCulture) == _filter)))
                 .Cast<object>().ToList();
         return new ListModel
         {
@@ -580,14 +609,18 @@ public sealed class App
             Render = o =>
             {
                 var e = (ProcEvent)o;
-                var cmd = string.IsNullOrEmpty(e.CommandLine) ? e.Name : e.CommandLine;
-                var text = C(e.Time.ToString("HH:mm:ss.fff"), 12) + C(e.Kind.ToString().ToLowerInvariant(), 5) + R(e.Pid.ToString(), 7)
+                var cmd = e.Network is { } n
+                    ? (n.Initiated ? $"{n.Protocol} {n.SourceIp}:{n.SourcePort} -> {n.DestinationIp}:{n.DestinationPort}  {e.Name}"
+                : $"{n.Protocol} {n.DestinationIp}:{n.DestinationPort} <- {n.SourceIp}:{n.SourcePort}  {e.Name}")
+                    : string.IsNullOrEmpty(e.CommandLine) ? e.Name : e.CommandLine;
+                var text = C(e.Time.ToString("HH:mm:ss.fff"), 12) + C(e.Kind == ProcEventKind.Network ? "net" : e.Kind.ToString().ToLowerInvariant(), 5) + R(e.Pid.ToString(), 7)
                     + R(e.ParentPid == 0 ? "" : e.ParentPid.ToString(), 7) + C(e.User, 16) + R(FormatSpan(e.Lifetime), 9)
                     + R(e.ExitCode?.ToString() ?? "", 4) + cmd;
                 string style = e.Kind switch
                 {
                     ProcEventKind.Start => Screen.Green,
                     ProcEventKind.Exec => Screen.Cyan,
+                    ProcEventKind.Network => Screen.Yellow,
                     _ => e.Lifetime is { TotalSeconds: < 1 } ? Screen.Magenta : Screen.Dim,
                 };
                 return (text, style);
@@ -622,6 +655,7 @@ public sealed class App
     {
         SigState.Trusted => Screen.Green,
         SigState.Untrusted => Screen.Red + Screen.Bold,
+        SigState.HashMismatch => "\x1b[1;37;41m",
         SigState.Expired => Screen.Yellow,
         SigState.SignedNoCertificate => Screen.Cyan,
         _ => Screen.Dim,
@@ -750,6 +784,13 @@ public sealed class App
         Wrapped("Started", p.StartTime?.ToString("yyyy-MM-dd HH:mm:ss.fff") ?? "?");
         Wrapped("Executable", p.ExePath ?? "(not accessible)");
         Wrapped("Command", p.CommandLine);
+        if (p.CurrentDirectory != null) Wrapped("Directory", p.CurrentDirectory);
+        var ident = new List<string>();
+        if (p.IntegrityLevel != null) ident.Add($"integrity {p.IntegrityLevel}");
+        if (p.SessionId != null) ident.Add($"session {p.SessionId}");
+        if (p.LogonId != null) ident.Add($"logon {p.LogonId}");
+        if (ident.Count > 0) Wrapped("Identity", string.Join(", ", ident));
+        Wrapped("Guid", p.ProcessGuid);
         if (d.Live) Wrapped("Resources", $"{p.Threads} threads, {Mem(p.MemoryBytes)} resident, {(p.OpenFileCount < 0 ? "?" : p.OpenFileCount.ToString())} open files/handles");
 
         Section("Calling chain (oldest ancestor → this process)");
@@ -774,6 +815,25 @@ public sealed class App
         foreach (var s in socks.OrderBy(s => s.State != "LISTEN").ThenBy(s => s.LocalPort))
             Add($"   {s.Proto,-5} {s.Local,-30} {s.Remote,-30} {s.State}", s.State == "LISTEN" ? Screen.Cyan : "");
         if (socks.Count == 0) Add("   none", Screen.Dim);
+
+        if (d.Meta is { Error: null } meta)
+        {
+            Section("Executable file");
+            if (meta.IsPe)
+            {
+                Wrapped("Company", meta.Company ?? "n/a");
+                Wrapped("Descr.", meta.Description ?? "n/a");
+                Wrapped("Product", $"{meta.Product ?? "n/a"} {meta.ProductVersion}".TrimEnd());
+                Wrapped("Version", meta.FileVersion ?? "n/a");
+                if (meta.OriginalFileName != null) Wrapped("Original", meta.OriginalFileName);
+                Wrapped("Machine", meta.MachineType + (meta.LinkTime is { } lt ? $", linked {lt:yyyy-MM-dd HH:mm}" : ""));
+            }
+            Wrapped("SHA256", meta.Sha256);
+            Wrapped("SHA1", meta.Sha1);
+            Wrapped("MD5", meta.Md5);
+            if (meta.PeSha256 != null) Wrapped("PESHA256", meta.PeSha256);
+            if (meta.ImpHash != null) Wrapped("IMPHASH", meta.ImpHash);
+        }
 
         Section("Executable signature");
         if (d.Signature is { } sig)
@@ -842,7 +902,9 @@ public sealed class App
             ("   1  Processes   flat list: PID, parent, owner, memory, open files, ports, command", ""),
             ("   2  Tree        parent/child tree (t toggles between list and tree)", ""),
             ("   3  Ports       every TCP/UDP socket and the process that owns it", ""),
-            ("   4  Events      recorded process starts/execs/exits, including short-lived processes", ""),
+            ("   4  Events      recorded process starts/execs/exits, including short-lived processes;", ""),
+            ("                  'net' rows are TCP connections (start with --network); --load FILE shows", ""),
+            ("                  a saved recording, Sysmon log or Procmon CSV export", ""),
             ("", ""),
             (" Keys", Screen.Bold + Screen.Cyan),
             ("   ↑ ↓ PgUp PgDn Home End (or j/k)   move", ""),
@@ -850,7 +912,7 @@ public sealed class App
             ("   u            (in details) go to the parent process", ""),
             ("   /            filter (name, user, command, PID or port); Esc clears", ""),
             ("   s            change sort order (processes view; 'signature' puts problems first)", ""),
-            ("   r            start/stop recording; events go to sentinel-<time>.jsonl", ""),
+            ("   r            start/stop recording; events go to sentinel-<time>.jsonl (or --format's type)", ""),
             ("   c            clear the recorded event list", ""),
             ("   x            export signing certificates of the selected process (exe + loaded modules)", ""),
             ("   X            export signing certificates of every running process", ""),
@@ -860,10 +922,11 @@ public sealed class App
             (" SIGNATURE column (the process's executable)", Screen.Bold + Screen.Cyan),
             ("   trusted     signed; the signer chains to a root in the local trust store (code-signing usage)", Screen.Green),
             ("   untrusted   signed, but the chain does not reach a trusted root (or is not valid for code signing)", Screen.Red),
+            ("   TAMPERED    the file changed after it was signed (its hash no longer matches the signature)", "\x1b[1;37;41m"),
             ("   expired     signer certificate expired and the signature has no timestamp", Screen.Yellow),
             ("   signed*     signed, but the signer certificate is not in the file (e.g. kernel modules)", Screen.Cyan),
             ("   unsigned    no signature found;  n/a  executable not readable;  …  being checked", ""),
-            ("   Only the certificate chain is checked; the file's hash is not compared with the signature.", Screen.Dim),
+            ("   Windows: WinVerifyTrust (hash, chain, timestamp; offline). Elsewhere: Authenticode hash + chain.", Screen.Dim),
             ("   Linux ELF binaries carry no embedded signatures, so they show as unsigned.", Screen.Dim),
             ("", ""),
             (" Recording", Screen.Bold + Screen.Cyan),

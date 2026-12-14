@@ -17,6 +17,8 @@ public sealed class SignatureBlock
 public sealed class FileSignature
 {
     public string Path { get; init; } = "";
+    /// <summary>The path actually opened (differs from Path for /proc/PID/exe).</summary>
+    public string? ReadPath { get; init; }
     public string Format { get; set; } = "unknown";
     public List<SignatureBlock> Blocks { get; } = new();
     public string? Note { get; set; }
@@ -38,7 +40,7 @@ public static class SignatureReader
 
     public static FileSignature Read(string path, string? displayPath = null, bool useCatalog = true)
     {
-        var result = new FileSignature { Path = displayPath ?? path };
+        var result = new FileSignature { Path = displayPath ?? path, ReadPath = path };
         try
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096);

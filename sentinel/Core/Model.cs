@@ -17,6 +17,16 @@ public sealed class ProcInfo
     public List<SocketEntry> Sockets { get; } = new();
     /// <summary>True for entries that come from the recorder's history rather than the live system.</summary>
     public bool Exited { get; set; }
+    public string? CurrentDirectory { get; set; }
+    /// <summary>Windows mandatory integrity level (Low, Medium, High, System); null elsewhere.</summary>
+    public string? IntegrityLevel { get; set; }
+    /// <summary>Windows logon session LUID ("0x3e7"); Linux audit login uid.</summary>
+    public string? LogonId { get; set; }
+    /// <summary>Windows terminal-services session; Linux audit session id.</summary>
+    public int? SessionId { get; set; }
+
+    /// <summary>Stable per-process id that survives PID reuse (same idea as Sysmon's ProcessGuid).</summary>
+    public string ProcessGuid => ProcessGuids.For(Pid, StartTime);
 
     public string Display => string.IsNullOrWhiteSpace(CommandLine) ? Name : CommandLine;
 
@@ -27,6 +37,7 @@ public sealed class ProcInfo
             Pid = Pid, ParentPid = ParentPid, Name = Name, User = User, ExePath = ExePath,
             CommandLine = CommandLine, StartTime = StartTime, Threads = Threads,
             MemoryBytes = MemoryBytes, OpenFileCount = OpenFileCount, Exited = Exited,
+            CurrentDirectory = CurrentDirectory, IntegrityLevel = IntegrityLevel, LogonId = LogonId, SessionId = SessionId,
         };
         c.Sockets.AddRange(Sockets);
         return c;
@@ -71,7 +82,10 @@ public sealed class SystemSnapshot
     }
 }
 
-public enum ProcEventKind { Start, Exec, Exit }
+public enum ProcEventKind { Start, Exec, Exit, Network }
+
+/// <summary>A new network connection (Sysmon event 3). Source is the side that initiated it.</summary>
+public sealed record NetworkInfo(string Protocol, bool Initiated, string SourceIp, int SourcePort, string DestinationIp, int DestinationPort);
 
 /// <summary>A process lifecycle event captured by the recorder.</summary>
 public sealed class ProcEvent
@@ -86,12 +100,27 @@ public sealed class ProcEvent
     public string CommandLine { get; set; } = "";
     public int? ExitCode { get; set; }
     public TimeSpan? Lifetime { get; set; }
-    /// <summary>Which mechanism observed it: netlink, etw or poll.</summary>
+    /// <summary>Which mechanism observed it: netlink, etw, poll, sysmon or an import format.</summary>
     public string Source { get; init; } = "";
+    public DateTime? ProcessStart { get; set; }
+    public string? CurrentDirectory { get; set; }
+    public string? IntegrityLevel { get; set; }
+    public string? LogonId { get; set; }
+    public int? SessionId { get; set; }
+    public NetworkInfo? Network { get; set; }
+    /// <summary>Process GUID supplied by the source (Sysmon); otherwise derived from PID and start time.</summary>
+    public string? SourceProcessGuid { get; set; }
+    public string? SourceParentProcessGuid { get; set; }
+    /// <summary>Original fields when the event came from Sysmon or an imported log.</summary>
+    public Dictionary<string, string>? Raw { get; set; }
+
+    public string ProcessGuid => SourceProcessGuid ?? ProcessGuids.For(Pid, ProcessStart ?? (Kind is ProcEventKind.Start or ProcEventKind.Exec ? Time : null));
 
     public static ProcEvent FromInfo(ProcEventKind kind, ProcInfo p, string source, DateTime? time = null) => new()
     {
         Time = time ?? DateTime.Now, Kind = kind, Pid = p.Pid, ParentPid = p.ParentPid, Name = p.Name,
         User = p.User, ExePath = p.ExePath, CommandLine = p.CommandLine, Source = source,
+        ProcessStart = p.StartTime, CurrentDirectory = p.CurrentDirectory, IntegrityLevel = p.IntegrityLevel,
+        LogonId = p.LogonId, SessionId = p.SessionId,
     };
 }

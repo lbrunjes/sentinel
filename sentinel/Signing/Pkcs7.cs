@@ -11,6 +11,8 @@ public sealed class SignerId
     public byte[]? SubjectKeyId { get; init; }
     public string DigestAlgorithm { get; init; } = "";
     public X509Certificate2? Certificate { get; set; }
+    /// <summary>PKCS#9 signingTime signed attribute (present on legacy timestamp countersignatures).</summary>
+    public DateTime? SigningTime { get; init; }
 
     public string Issuer
     {
@@ -40,6 +42,17 @@ public sealed class Pkcs7Info
     public List<Pkcs7Info> Timestamps { get; } = new();
     /// <summary>Additional Authenticode signatures (dual SHA-1/SHA-256 signing).</summary>
     public List<Pkcs7Info> Nested { get; } = new();
+    /// <summary>Authenticode: the image digest the signature covers (SpcIndirectDataContent.messageDigest).</summary>
+    public byte[]? ImageDigest { get; set; }
+    public string? ImageDigestAlgorithm { get; set; }
+    /// <summary>RFC 3161 token: the time asserted by the timestamp authority.</summary>
+    public DateTime? TimestampTime { get; set; }
+
+    /// <summary>When the file was signed, according to its timestamp (or a signing-time attribute).</summary>
+    public DateTime? SigningTime =>
+        Timestamps.Select(t => t.TimestampTime).FirstOrDefault(t => t.HasValue)
+        ?? CounterSigners.Select(c => c.SigningTime).FirstOrDefault(t => t.HasValue)
+        ?? Signers.Select(c => c.SigningTime).FirstOrDefault(t => t.HasValue);
 
     public string ContentDescription => ContentType switch
     {
@@ -89,7 +102,44 @@ public static class Pkcs7
     const string OidRfc3161Timestamp = "1.3.6.1.4.1.311.3.3.1";
     const string OidCounterSignature = "1.2.840.113549.1.9.6";
 
+    const string OidSigningTime = "1.2.840.113549.1.9.5";
     static readonly Asn1Tag Context0 = new(TagClass.ContextSpecific, 0);
+
+    /// <summary>
+    /// eContent: Authenticode puts SpcIndirectDataContent directly in [0]; everything else (TSTInfo,
+    /// data) wraps it in an OCTET STRING.
+    /// </summary>
+    static void ReadEncapsulatedContent(AsnReader content, Pkcs7Info info)
+    {
+        try
+        {
+            var tag = content.PeekTag();
+            if (info.ContentType == OidSpcIndirectData && tag.HasSameClassAndValue(Asn1Tag.Sequence))
+            {
+                // SpcIndirectDataContent ::= SEQUENCE { data SpcAttributeTypeAndOptionalValue, messageDigest DigestInfo }
+                var spc = content.ReadSequence();
+                spc.ReadEncodedValue();
+                var digestInfo = spc.ReadSequence();
+                var alg = digestInfo.ReadSequence();
+                info.ImageDigestAlgorithm = DigestName(alg.ReadObjectIdentifier());
+                info.ImageDigest = digestInfo.ReadOctetString();
+            }
+            else if (info.ContentType == OidTstInfo && tag.HasSameClassAndValue(Asn1Tag.PrimitiveOctetString))
+            {
+                // TSTInfo ::= SEQUENCE { version, policy, messageImprint, serialNumber, genTime GeneralizedTime, ... }
+                var tst = new AsnReader(content.ReadOctetString(), AsnEncodingRules.BER).ReadSequence();
+                tst.ReadEncodedValue();
+                tst.ReadEncodedValue();
+                tst.ReadEncodedValue();
+                tst.ReadEncodedValue();
+                info.TimestampTime = tst.ReadGeneralizedTime().LocalDateTime;
+            }
+        }
+        catch { /* content is informational only */ }
+    }
+
+    static DateTime ReadTime(AsnReader r) =>
+        r.PeekTag().HasSameClassAndValue(Asn1Tag.UtcTime) ? r.ReadUtcTime().LocalDateTime : r.ReadGeneralizedTime().LocalDateTime;
     static readonly Asn1Tag Context1 = new(TagClass.ContextSpecific, 1);
 
     public static Pkcs7Info Parse(ReadOnlyMemory<byte> data) => Parse(data, 0);
@@ -108,6 +158,7 @@ public static class Pkcs7
         sd.ReadEncodedValue();                    // digestAlgorithms
         var encap = sd.ReadSequence();
         info.ContentType = encap.ReadObjectIdentifier();
+        if (encap.HasData) ReadEncapsulatedContent(encap.ReadSequence(Context0), info);
 
         if (sd.HasData && sd.PeekTag().HasSameClassAndValue(Context0))
         {
@@ -152,7 +203,21 @@ public static class Pkcs7
         }
 
         var digest = si.ReadSequence().ReadObjectIdentifier();
-        if (si.HasData && si.PeekTag().HasSameClassAndValue(Context0)) si.ReadEncodedValue(); // signedAttrs
+        DateTime? signingTime = null;
+        if (si.HasData && si.PeekTag().HasSameClassAndValue(Context0))
+        {
+            var signed = si.ReadSetOf(skipSortOrderValidation: true, expectedTag: Context0);
+            while (signed.HasData)
+            {
+                var attr = signed.ReadSequence();
+                var oid = attr.ReadObjectIdentifier();
+                var values = attr.ReadSetOf(skipSortOrderValidation: true);
+                if (oid == OidSigningTime && values.HasData)
+                {
+                    try { signingTime = ReadTime(values); } catch { }
+                }
+            }
+        }
         si.ReadEncodedValue();  // signatureAlgorithm
         si.ReadEncodedValue();  // signature
 
@@ -184,7 +249,7 @@ public static class Pkcs7
             }
         }
 
-        return new SignerId { IssuerRaw = issuer, SerialRaw = serial, SubjectKeyId = ski, DigestAlgorithm = DigestName(digest) };
+        return new SignerId { IssuerRaw = issuer, SerialRaw = serial, SubjectKeyId = ski, DigestAlgorithm = DigestName(digest), SigningTime = signingTime };
     }
 
     internal static X509Certificate2? FindCertificate(IEnumerable<X509Certificate2> certs, SignerId id)

@@ -71,6 +71,7 @@ internal static unsafe class Native
     [DllImport("kernel32.dll", SetLastError = true)] public static extern bool K32GetProcessMemoryInfo(IntPtr h, out PROCESS_MEMORY_COUNTERS pmc, uint cb);
     [DllImport("kernel32.dll", SetLastError = true)] public static extern bool K32EnumProcesses(uint* ids, uint cb, out uint needed);
     [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool ProcessIdToSessionId(uint pid, out uint session);
     [DllImport("kernel32.dll", SetLastError = true)] public static extern bool ReadProcessMemory(IntPtr h, IntPtr addr, void* buf, nint size, out nint read);
     [DllImport("kernel32.dll", SetLastError = true)] public static extern bool DuplicateHandle(IntPtr srcProc, IntPtr src, IntPtr dstProc, out IntPtr dst, uint access, bool inherit, uint options);
     [DllImport("kernel32.dll", SetLastError = true)] public static extern uint GetFileType(IntPtr h);
@@ -90,7 +91,7 @@ internal static unsafe class Native
 
     // ------------------------------------------------------------ advapi32 (tokens)
     public const uint TOKEN_QUERY = 0x8, TOKEN_ADJUST_PRIVILEGES = 0x20;
-    public const int TokenUser = 1;
+    public const int TokenUser = 1, TokenStatistics = 10, TokenIntegrityLevel = 25;
 
     [StructLayout(LayoutKind.Sequential)] public struct LUID { public uint Low; public int High; }
     [StructLayout(LayoutKind.Sequential)] public struct TOKEN_PRIVILEGES { public uint Count; public LUID Luid; public uint Attributes; }

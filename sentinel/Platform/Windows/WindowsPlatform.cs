@@ -104,12 +104,15 @@ public sealed unsafe class WindowsPlatform : IPlatform
             if (QueryFullProcessImageNameW(h, 0, buf, ref size)) p.ExePath = new string(buf, 0, (int)size);
 
             if (p.ParentPid == 0) p.ParentPid = ReadParentPid(h);
-            p.CommandLine = ReadCommandLine(h) ?? ReadCommandLineFromPeb(p.Pid) ?? p.CommandLine;
+            var (pebCmd, cwd) = ReadPebStrings(p.Pid);
+            p.CommandLine = ReadCommandLine(h) ?? pebCmd ?? p.CommandLine;
+            p.CurrentDirectory = cwd;
+            if (ProcessIdToSessionId((uint)p.Pid, out uint session)) p.SessionId = (int)session;
             if (GetProcessTimes(h, out long created, out _, out _, out _) && created > 0)
                 p.StartTime = DateTime.FromFileTime(created);
             if (K32GetProcessMemoryInfo(h, out var pmc, (uint)sizeof(PROCESS_MEMORY_COUNTERS)))
                 p.MemoryBytes = (long)pmc.WorkingSetSize;
-            p.User = ReadOwner(h) ?? p.User;
+            ReadToken(h, p);
         }
         finally { CloseHandle(h); }
         return true;
@@ -139,53 +142,88 @@ public sealed unsafe class WindowsPlatform : IPlatform
         finally { Marshal.FreeHGlobal(buf); }
     }
 
-    /// <summary>Fallback for Windows before 8.1 (and Wine): read the command line out of the target's PEB.</summary>
-    static string? ReadCommandLineFromPeb(int pid)
+    /// <summary>
+    /// Read the command line and current directory out of the target's PEB (RTL_USER_PROCESS_PARAMETERS).
+    /// The command line is also the fallback for Windows before 8.1 and for Wine.
+    /// </summary>
+    static (string? Cmd, string? Cwd) ReadPebStrings(int pid)
     {
         var h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, (uint)pid);
-        if (h == IntPtr.Zero) return null;
+        if (h == IntPtr.Zero) return (null, null);
         try
         {
             int ptr = IntPtr.Size;
             var pbi = stackalloc byte[ptr * 6];
-            if (NtQueryInformationProcess(h, ProcessBasicInformation, (IntPtr)pbi, ptr * 6, out _) != 0) return null;
+            if (NtQueryInformationProcess(h, ProcessBasicInformation, (IntPtr)pbi, ptr * 6, out _) != 0) return (null, null);
             var peb = *(IntPtr*)(pbi + ptr);                       // PebBaseAddress
-            if (peb == IntPtr.Zero) return null;
+            if (peb == IntPtr.Zero) return (null, null);
             IntPtr parameters;
-            if (!ReadProcessMemory(h, peb + (ptr == 8 ? 0x20 : 0x10), &parameters, ptr, out _)) return null;
-            int cmdOffset = ptr == 8 ? 0x70 : 0x40;                  // RTL_USER_PROCESS_PARAMETERS.CommandLine
-            var us = stackalloc byte[ptr * 2];
-            if (!ReadProcessMemory(h, parameters + cmdOffset, us, ptr * 2, out _)) return null;
-            int len = *(ushort*)us;
-            var buffer = *(IntPtr*)(us + ptr);
-            if (len == 0 || buffer == IntPtr.Zero || len > 65534) return null;
-            var chars = new char[len / 2];
-            fixed (char* c = chars)
-                if (!ReadProcessMemory(h, buffer, c, len, out _)) return null;
-            return new string(chars);
+            if (!ReadProcessMemory(h, peb + (ptr == 8 ? 0x20 : 0x10), &parameters, ptr, out _)) return (null, null);
+            var cwd = ReadRemoteUnicodeString(h, parameters + (ptr == 8 ? 0x38 : 0x24));   // CurrentDirectory.DosPath
+            var cmd = ReadRemoteUnicodeString(h, parameters + (ptr == 8 ? 0x70 : 0x40));   // CommandLine
+            return (cmd, cwd);
         }
         finally { CloseHandle(h); }
     }
 
-    string? ReadOwner(IntPtr h)
+    static string? ReadRemoteUnicodeString(IntPtr h, IntPtr address)
     {
-        if (!OpenProcessToken(h, TOKEN_QUERY, out var token)) return null;
+        int ptr = IntPtr.Size;
+        var us = stackalloc byte[ptr * 2];
+        if (!ReadProcessMemory(h, address, us, ptr * 2, out _)) return null;
+        int len = *(ushort*)us;
+        var buffer = *(IntPtr*)(us + ptr);
+        if (len == 0 || buffer == IntPtr.Zero || len > 65534) return null;
+        var chars = new char[len / 2];
+        fixed (char* c = chars)
+            if (!ReadProcessMemory(h, buffer, c, len, out _)) return null;
+        return new string(chars);
+    }
+
+    /// <summary>Owner, integrity level and logon session from the process token.</summary>
+    void ReadToken(IntPtr h, ProcInfo p)
+    {
+        if (!OpenProcessToken(h, TOKEN_QUERY, out var token)) return;
         try
         {
-            GetTokenInformation(token, TokenUser, IntPtr.Zero, 0, out int needed);
-            if (needed <= 0) return null;
-            var buf = Marshal.AllocHGlobal(needed);
-            try
+            var user = WithTokenData(token, TokenUser, b => AccountName(new SecurityIdentifier(Marshal.ReadIntPtr(b)))); // TOKEN_USER.User.Sid
+            if (user != null) p.User = user;
+            p.IntegrityLevel = WithTokenData(token, TokenIntegrityLevel, b =>
             {
-                if (!GetTokenInformation(token, TokenUser, buf, needed, out _)) return null;
-                var sid = new SecurityIdentifier(Marshal.ReadIntPtr(buf)); // TOKEN_USER.User.Sid
-                return AccountName(sid);
-            }
-            finally { Marshal.FreeHGlobal(buf); }
+                var sid = new SecurityIdentifier(Marshal.ReadIntPtr(b)).Value;   // TOKEN_MANDATORY_LABEL.Label.Sid = S-1-16-<rid>
+                return int.TryParse(sid[(sid.LastIndexOf('-') + 1)..], out int rid) ? IntegrityName(rid) : null;
+            });
+            p.LogonId = WithTokenData(token, TokenStatistics, b =>
+            {
+                ulong luid = (uint)Marshal.ReadInt32(b, 8) | ((ulong)(uint)Marshal.ReadInt32(b, 12) << 32); // AuthenticationId
+                return "0x" + luid.ToString("x");
+            });
         }
-        catch { return null; }
+        catch { }
         finally { CloseHandle(token); }
     }
+
+    /// <summary>Query token information into unmanaged memory (it contains pointers into itself) and read it.</summary>
+    static string? WithTokenData(IntPtr token, int cls, Func<IntPtr, string?> read)
+    {
+        GetTokenInformation(token, cls, IntPtr.Zero, 0, out int needed);
+        if (needed <= 0 || needed > 1 << 16) return null;
+        var buf = Marshal.AllocHGlobal(needed);
+        try { return GetTokenInformation(token, cls, buf, needed, out _) ? read(buf) : null; }
+        catch { return null; }
+        finally { Marshal.FreeHGlobal(buf); }
+    }
+
+    internal static string IntegrityName(int rid) => rid switch
+    {
+        < 0x1000 => "Untrusted",
+        < 0x2000 => "Low",
+        < 0x2100 => "Medium",
+        < 0x3000 => "MediumPlus",
+        < 0x4000 => "High",
+        < 0x5000 => "System",
+        _ => "Protected",
+    };
 
     string AccountName(SecurityIdentifier sid)
     {
@@ -202,9 +240,15 @@ public sealed unsafe class WindowsPlatform : IPlatform
 
     // ---------------------------------------------------------------- modules / exe
 
-    public List<string> GetModules(int pid)
+    public List<SocketEntry> GetSocketsWithOwners() => GetSockets();
+
+    public List<string> GetModules(int pid) =>
+        GetModuleDetails(pid).Skip(1).Select(m => m.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+    /// <summary>All modules including the executable (first), with base address and size.</summary>
+    public List<ModuleInfo> GetModuleDetails(int pid)
     {
-        var list = new List<string>();
+        var list = new List<ModuleInfo>();
         IntPtr snap = INVALID_HANDLE_VALUE;
         for (int attempt = 0; attempt < 5 && snap == INVALID_HANDLE_VALUE; attempt++)
         {
@@ -215,15 +259,11 @@ public sealed unsafe class WindowsPlatform : IPlatform
         try
         {
             var e = new MODULEENTRY32W { dwSize = (uint)Marshal.SizeOf<MODULEENTRY32W>() };
-            bool first = true;
             for (bool ok = Module32FirstW(snap, ref e); ok; ok = Module32NextW(snap, ref e))
-            {
-                if (first) { first = false; continue; } // the first module is the executable itself
-                list.Add(e.szExePath);
-            }
+                list.Add(new ModuleInfo(e.szExePath, (ulong)(long)e.modBaseAddr, e.modBaseSize));
         }
         finally { CloseHandle(snap); }
-        return list.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        return list;
     }
 
     public string? GetExecutableReadPath(ProcInfo p) => p.ExePath != null && File.Exists(p.ExePath) ? p.ExePath : null;

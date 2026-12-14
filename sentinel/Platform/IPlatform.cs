@@ -19,6 +19,12 @@ public interface IPlatform
 
     OpenFilesResult GetOpenFiles(int pid);
 
+    /// <summary>Current TCP/UDP sockets with owning PIDs (cheaper than a full snapshot).</summary>
+    List<SocketEntry> GetSocketsWithOwners();
+
+    /// <summary>Loaded images with base address and size (for listdlls-style output).</summary>
+    List<ModuleInfo> GetModuleDetails(int pid);
+
     /// <summary>Executable images mapped into the process (DLLs / shared objects), excluding the main exe.</summary>
     List<string> GetModules(int pid);
 
@@ -36,6 +42,8 @@ public interface IProcessWatcher : IDisposable
     /// <summary>Throws if the mechanism is unavailable (e.g. not elevated).</summary>
     void Start();
 }
+
+public sealed record ModuleInfo(string Path, ulong Base, ulong Size);
 
 public static class PlatformFactory
 {

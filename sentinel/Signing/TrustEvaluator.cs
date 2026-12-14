@@ -19,6 +19,8 @@ public enum SigState
     Expired,
     /// <summary>Signed, but the chain does not reach a trusted root (self-signed, unknown CA, wrong usage...).</summary>
     Untrusted,
+    /// <summary>The file's contents no longer match the digest that was signed: it was modified after signing.</summary>
+    HashMismatch,
 }
 
 public sealed record TrustResult(SigState State, string Signer, string Detail)
@@ -35,12 +37,14 @@ public sealed record TrustResult(SigState State, string Signer, string Detail)
         SigState.Trusted => "trusted",
         SigState.Expired => "expired",
         SigState.Untrusted => "untrusted",
+        SigState.HashMismatch => "TAMPERED",
         _ => "?",
     };
 
     /// <summary>Sort rank: problems first.</summary>
     public int Rank => State switch
     {
+        SigState.HashMismatch => -1,
         SigState.Untrusted => 0,
         SigState.Expired => 1,
         SigState.Unsigned => 2,
@@ -52,9 +56,10 @@ public sealed record TrustResult(SigState State, string Signer, string Detail)
 }
 
 /// <summary>
-/// Decides whether a file's signing certificate chains to a root in the local trust store
-/// (Windows certificate store; OpenSSL store on Linux). This checks the certificate chain only:
-/// the file's hash is not compared with the signed digest.
+/// Decides whether a file's signature is intact and trusted.
+/// On Windows this is WinVerifyTrust (hash + chain + usage + timestamp, as Process Explorer and
+/// Sigcheck do). Elsewhere the Authenticode image hash is recomputed and compared with the signed
+/// digest, and the signer's chain is built against the local trust store (OpenSSL on Linux).
 /// </summary>
 public static class TrustEvaluator
 {
@@ -62,6 +67,35 @@ public static class TrustEvaluator
     static readonly ConcurrentDictionary<string, (bool Trusted, bool TimeInvalid, string Detail)> ChainCache = new();
 
     public static TrustResult Evaluate(FileSignature sig)
+    {
+        if (OperatingSystem.IsWindows() && sig.IsSigned && WinTrust.Evaluate(sig) is { } win) return win;
+        if (sig.IsSigned && HashMismatch(sig) is { } bad) return bad;
+        return EvaluateChain(sig);
+    }
+
+    /// <summary>Compare each Authenticode signature's signed digest with the file's actual image hash.</summary>
+    static TrustResult? HashMismatch(FileSignature sig)
+    {
+        if (sig.ReadPath == null) return null;
+        var blocks = sig.Blocks.Where(b => b.Source == "authenticode").ToList();
+        if (blocks.Count == 0) return null;
+        var meta = FileMetadata.Get(sig.ReadPath);
+        foreach (var info in blocks.SelectMany(b => new[] { b.Info }.Concat(b.Info.Nested)))
+        {
+            if (info.ImageDigest == null) continue;
+            var actual = info.ImageDigestAlgorithm switch { "sha1" => meta.PeSha1, "sha256" => meta.PeSha256, _ => null };
+            if (actual == null) continue;
+            if (!string.Equals(actual, Convert.ToHexStringLower(info.ImageDigest), StringComparison.OrdinalIgnoreCase))
+            {
+                var signer = info.Signers.FirstOrDefault()?.Certificate?.GetNameInfo(X509NameType.SimpleName, false) ?? "";
+                return new TrustResult(SigState.HashMismatch, signer,
+                    $"file was modified after signing: {info.ImageDigestAlgorithm} image hash {actual} does not match the signed digest {Convert.ToHexStringLower(info.ImageDigest)}");
+            }
+        }
+        return null;
+    }
+
+    static TrustResult EvaluateChain(FileSignature sig)
     {
         if (!sig.IsSigned)
         {

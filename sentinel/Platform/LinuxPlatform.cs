@@ -86,6 +86,9 @@ public sealed class LinuxPlatform : IPlatform
         catch { }
 
         p.ExePath = ReadLink($"/proc/{pid}/exe");
+        p.CurrentDirectory = ReadLink($"/proc/{pid}/cwd");
+        p.LogonId = ReadAuditId($"/proc/{pid}/loginuid") is { } login ? login.ToString(CultureInfo.InvariantCulture) : null;
+        p.SessionId = ReadAuditId($"/proc/{pid}/sessionid") is { } sid ? (int)sid : null;
         if (p.ExePath != null)
         {
             var file = Path.GetFileName(p.ExePath.EndsWith(" (deleted)", StringComparison.Ordinal) ? p.ExePath[..^10] : p.ExePath);
@@ -94,6 +97,16 @@ public sealed class LinuxPlatform : IPlatform
         }
         if (string.IsNullOrEmpty(p.CommandLine)) p.CommandLine = $"[{p.Name}]"; // kernel thread
         return p;
+    }
+
+    /// <summary>Audit login uid / session id; 4294967295 means "not set".</summary>
+    static uint? ReadAuditId(string path)
+    {
+        try
+        {
+            return uint.TryParse(File.ReadAllText(path).Trim(), out uint v) && v != uint.MaxValue ? v : null;
+        }
+        catch { return null; }
     }
 
     internal static string CleanCmdline(byte[] raw)
@@ -197,6 +210,49 @@ public sealed class LinuxPlatform : IPlatform
         {
             return new OpenFilesResult(list, "process is gone");
         }
+    }
+
+    public List<SocketEntry> GetSocketsWithOwners()
+    {
+        var sockets = ReadSockets();
+        var owner = new Dictionary<long, int>();
+        foreach (var pid in EnumeratePids())
+        {
+            try
+            {
+                foreach (var fd in Directory.EnumerateFileSystemEntries($"/proc/{pid}/fd"))
+                    if (ReadLink(fd) is { } t && TryParseSocketInode(t, out long inode)) owner.TryAdd(inode, pid);
+            }
+            catch { }
+        }
+        for (int i = 0; i < sockets.Count; i++)
+            if (owner.TryGetValue(sockets[i].Inode, out int pid)) sockets[i] = sockets[i] with { Pid = pid };
+        return sockets;
+    }
+
+    public List<ModuleInfo> GetModuleDetails(int pid)
+    {
+        // Lowest start and highest end address of each mapped file.
+        var ranges = new Dictionary<string, (ulong Lo, ulong Hi)>(StringComparer.Ordinal);
+        var order = new List<string>();
+        try
+        {
+            foreach (var line in File.ReadLines($"/proc/{pid}/maps"))
+            {
+                int slash = line.IndexOf('/');
+                int dash = line.IndexOf('-');
+                int space = line.IndexOf(' ');
+                if (slash < 0 || dash < 0 || space < dash) continue;
+                var path = line[slash..].Trim();
+                if (path.EndsWith(" (deleted)", StringComparison.Ordinal)) path = path[..^10];
+                if (path.StartsWith("/dev/", StringComparison.Ordinal) || path.StartsWith("/memfd:", StringComparison.Ordinal)) continue;
+                ulong lo = Convert.ToUInt64(line[..dash], 16), hi = Convert.ToUInt64(line[(dash + 1)..space], 16);
+                if (ranges.TryGetValue(path, out var r)) ranges[path] = (Math.Min(r.Lo, lo), Math.Max(r.Hi, hi));
+                else { ranges[path] = (lo, hi); order.Add(path); }
+            }
+        }
+        catch { }
+        return order.Select(p => new ModuleInfo(p, ranges[p].Lo, ranges[p].Hi - ranges[p].Lo)).ToList();
     }
 
     public List<string> GetModules(int pid)
